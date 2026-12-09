@@ -30,7 +30,10 @@ import '../../domain/usecases/read_live_sample.dart';
 import '../../domain/usecases/negotiate_telemetry.dart';
 import '../../presentation/cubits/connection_cubit.dart';
 import '../../presentation/cubits/tuners_cubit.dart';
+import '../ecu/ecu_identity_store.dart';
+import '../../data/datasources/log_review_remote_data_source.dart';
 import '../logging/connection_log.dart';
+import '../logging/log_review_service.dart';
 import '../telemetry/telemetry_upload_service.dart';
 
 final GetIt sl = GetIt.instance;
@@ -43,6 +46,8 @@ final GetIt sl = GetIt.instance;
 void setupServiceLocator() {
   // Diagnostic connection log, shared app-wide.
   sl.registerLazySingleton<IConnectionLog>(() => ConnectionLogImpl());
+  // Live DME identification, shown on the DME identity screen.
+  sl.registerLazySingleton<EcuIdentityStore>(() => EcuIdentityStore());
 
   // Data sources.
   sl.registerLazySingleton<ISecureStorageDataSource>(
@@ -53,6 +58,7 @@ void setupServiceLocator() {
         doip: DoipDataSourceImpl(log: sl()),
         hsfz: HsfzDataSourceImpl(log: sl()),
         log: sl(),
+        identity: sl(),
       ));
   sl.registerLazySingleton<IMhdDataSource>(() => MhdDataSourceImpl(sl()));
   sl.registerLazySingleton<ITelemetryRemoteDataSource>(
@@ -95,11 +101,18 @@ void setupServiceLocator() {
   sl.registerFactory(() => LogoutDevice(sl()));
   sl.registerFactory(() => ForgetDevice(sl()));
   sl.registerFactory(() => ListDevicePairings(sl()));
+  // Publishes connection logs to the paired relay for review.
+  sl.registerLazySingleton<LogReviewService>(() => LogReviewService(
+        remote: LogReviewRemoteDataSourceImpl(),
+        listPairings: () => sl<ListDevicePairings>()(),
+        authenticate: (pairing) => sl<AuthenticateDevice>()(pairing),
+      ));
 
   // Cubits: factories, since each screen that owns one creates and
   // disposes its own instance.
   sl.registerFactory(
     () => ConnectionCubit(
+      logReview: sl(),
       connectToVehicle: sl(),
       disconnectFromVehicle: sl(),
       readLiveSample: sl(),

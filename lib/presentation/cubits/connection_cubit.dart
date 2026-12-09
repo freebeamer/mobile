@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import '../../core/logging/connection_log.dart';
+import '../../core/logging/log_review_service.dart';
 import '../../core/telemetry/telemetry_upload_service.dart';
 import '../../data/models/device_pairing.dart';
 import '../../data/models/telemetry_config.dart';
@@ -44,6 +47,7 @@ class ConnectionCubit extends Cubit<VehicleConnectionState> {
       required String clientId,
       required String sessionToken}) _buildTelemetryConfig;
   final IConnectionLog _log;
+  final LogReviewService? _logReview;
   bool _running = false;
 
   bool _stopRequested = false;
@@ -72,7 +76,9 @@ class ConnectionCubit extends Cubit<VehicleConnectionState> {
             required String sessionToken})?
         buildTelemetryConfig,
     IConnectionLog log = const NoopConnectionLog(),
+    LogReviewService? logReview,
   })  : _log = log,
+        _logReview = logReview,
         _connectToVehicle = connectToVehicle,
         _disconnectFromVehicle = disconnectFromVehicle,
         _readLiveSample = readLiveSample,
@@ -96,6 +102,7 @@ class ConnectionCubit extends Cubit<VehicleConnectionState> {
     }
     _running = true;
     _stopRequested = false;
+    final sessionStarted = DateTime.now();
     _log.log('session',
         'start: adapter $address:$port, source 0x${sourceAddress.toRadixString(16)}, '
         'relay ${pairing.relayUrl.isEmpty ? '(none)' : pairing.relayUrl}');
@@ -115,6 +122,8 @@ class ConnectionCubit extends Cubit<VehicleConnectionState> {
         sessionToken = await _authenticateDevice(pairing);
         _currentSessionToken = sessionToken;
         _log.log('relay', 'device authenticated');
+        // Online: publish logs from earlier sessions at the car.
+        unawaited(_logReview?.flush());
       } catch (e) {
         _log.log('relay', 'device authentication failed (continuing, samples buffer locally): $e');
         // Unreachable/offline, or the pairing was revoked: proceed
@@ -191,8 +200,32 @@ class ConnectionCubit extends Cubit<VehicleConnectionState> {
           }
           _log.log('session', 'session ended');
           _running = false;
+          unawaited(_publishSessionLog(pairing, sessionStarted));
         }
       }
+    }
+  }
+
+  /// Queues this session's log lines for review on the paired relay,
+  /// then tries to send right away (it stays queued if offline).
+  Future<void> _publishSessionLog(
+      DevicePairing pairing, DateTime started) async {
+    final review = _logReview;
+    if (review == null) return;
+    try {
+      final lines = _log.entries
+          .where((e) => !e.time.isBefore(started))
+          .map((e) => e.toString())
+          .join('\n');
+      final outcome = state.status == ConnectionStatus.error
+          ? 'FAILED: ${state.connectionError ?? 'unknown error'}'
+          : 'ended normally';
+      await review.enqueue(lines,
+          reason: 'session ${pairing.displayName}: $outcome',
+          clientId: pairing.clientId);
+      await review.flush();
+    } catch (_) {
+      // Publishing a log must never affect the session itself.
     }
   }
 

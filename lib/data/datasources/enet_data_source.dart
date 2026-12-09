@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../../core/ecu/ecu_identity_store.dart';
 import '../../core/logging/connection_log.dart';
 import '../../doip/frame.dart';
 import '../../doip/payload_types.dart';
 import '../../hsfz/frame.dart';
 import 'doip_data_source.dart';
+import 'ecu_identity.dart';
 import 'hsfz_data_source.dart';
 
 enum EnetProtocol { hsfz, doip }
@@ -56,6 +58,7 @@ class EnetDataSourceImpl implements IDoipDataSource {
   final IDoipDataSource _doip;
   final HsfzDataSourceImpl _hsfz;
   final IConnectionLog _log;
+  final EcuIdentityStore? _identity;
   final EnetScanOptions scan;
 
   String? _host;
@@ -72,10 +75,12 @@ class EnetDataSourceImpl implements IDoipDataSource {
     required IDoipDataSource doip,
     required HsfzDataSourceImpl hsfz,
     IConnectionLog log = const NoopConnectionLog(),
+    EcuIdentityStore? identity,
     this.scan = const EnetScanOptions(),
   })  : _doip = doip,
         _hsfz = hsfz,
-        _log = log;
+        _log = log,
+        _identity = identity;
 
   @override
   int? get targetAddress => _active?.targetAddress;
@@ -114,6 +119,8 @@ class EnetDataSourceImpl implements IDoipDataSource {
           activePort = port;
           _log.log('enet',
               'connected: ${p.name} on port $port, target 0x${target.toRadixString(16)}');
+          _identity?.connected(p.name, port, target);
+          await logEcuIdentity(source, _log, store: _identity);
           return target;
         } catch (e) {
           await source.close();
@@ -137,6 +144,17 @@ class EnetDataSourceImpl implements IDoipDataSource {
     }
 
     scanned = false;
+    _identity?.startConnecting(host, _port);
+    try {
+      return await _search(host, tryPort, tried, identified, failures);
+    } catch (e) {
+      _identity?.failed(e is DoipException ? e.message : '$e');
+      rethrow;
+    }
+  }
+
+  Future<int> _search(String host, Future<int?> Function(int) tryPort,
+      Set<int> tried, List<String> identified, List<String> failures) async {
     _log.log('enet', 'trying $host:$_port (auto-detect)');
     final direct = await tryPort(_port);
     if (direct != null) return direct;
