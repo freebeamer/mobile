@@ -4,6 +4,7 @@ import '../../data/datasources/deep_link_data_source.dart';
 import '../../data/datasources/device_auth_remote_data_source.dart';
 import '../../data/datasources/doip_data_source.dart';
 import '../../data/datasources/enet_data_source.dart';
+import '../../data/datasources/enet_discovery.dart';
 import '../../data/datasources/hsfz_data_source.dart';
 import '../../data/datasources/mhd_data_source.dart';
 import '../../data/datasources/secure_storage_data_source.dart';
@@ -52,13 +53,15 @@ void setupServiceLocator() {
   // Data sources.
   sl.registerLazySingleton<ISecureStorageDataSource>(
       () => SecureStorageDataSourceImpl());
-  // ENET link: auto-detects HSFZ (BMW F-series, port 6801) or DoIP and
-  // falls back to scanning the adapter's ports. See EnetDataSourceImpl.
+  // ENET link: auto-detects HSFZ (BMW F-series, port 6801) or DoIP; if
+  // that port fails, tries the remembered endpoint, UDP discovery and
+  // the known ports, then sweeps the adapter. See EnetDataSourceImpl.
   sl.registerLazySingleton<IDoipDataSource>(() => EnetDataSourceImpl(
         doip: DoipDataSourceImpl(log: sl()),
         hsfz: HsfzDataSourceImpl(log: sl()),
         log: sl(),
         identity: sl(),
+        memory: FileEnetEndpointMemory(),
       ));
   sl.registerLazySingleton<IMhdDataSource>(() => MhdDataSourceImpl(sl()));
   sl.registerLazySingleton<ITelemetryRemoteDataSource>(
