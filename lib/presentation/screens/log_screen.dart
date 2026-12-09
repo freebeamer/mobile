@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/di/service_locator.dart';
 import '../../core/logging/connection_log.dart';
+import '../../core/logging/log_review_service.dart';
 
 /// Shows the diagnostic connection log live, with copy-all and clear.
 class LogScreen extends StatefulWidget {
@@ -16,6 +18,8 @@ class LogScreen extends StatefulWidget {
 
 class _LogScreenState extends State<LogScreen> {
   final IConnectionLog _log = sl<IConnectionLog>();
+  final LogReviewService _review = sl<LogReviewService>();
+  bool _sending = false;
   final ScrollController _scroll = ScrollController();
   StreamSubscription<void>? _sub;
   String? _path;
@@ -44,8 +48,40 @@ class _LogScreenState extends State<LogScreen> {
     super.dispose();
   }
 
+  /// The whole saved log (every session, including the rotated `.1`
+  /// part), falling back to this run's lines if the file can't be read.
+  Future<String> _fullLogText() async {
+    final path = await _log.filePath();
+    if (path == null) return _log.exportText();
+    final parts = <String>[];
+    for (final p in ['$path.1', path]) {
+      final f = File(p);
+      if (await f.exists()) parts.add(await f.readAsString());
+    }
+    final text = parts.join();
+    return text.trim().isEmpty ? _log.exportText() : text;
+  }
+
+  Future<void> _sendForReview() async {
+    setState(() => _sending = true);
+    String message;
+    try {
+      await _review.enqueue(await _fullLogText(), reason: 'sent from log screen');
+      final sent = await _review.flush();
+      message = sent > 0
+          ? 'Log sent for review'
+          : 'Saved; it will be sent when the phone is online'
+              '${_review.lastError == null ? '' : ' (${_review.lastError})'}';
+    } catch (e) {
+      message = 'Could not queue the log: $e';
+    }
+    if (!mounted) return;
+    setState(() => _sending = false);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
   Future<void> _copy() async {
-    await Clipboard.setData(ClipboardData(text: _log.exportText()));
+    await Clipboard.setData(ClipboardData(text: await _fullLogText()));
     if (!mounted) return;
     ScaffoldMessenger.of(context)
         .showSnackBar(const SnackBar(content: Text('Log copied to clipboard')));
@@ -59,6 +95,15 @@ class _LogScreenState extends State<LogScreen> {
       appBar: AppBar(
         title: const Text('Connection log'),
         actions: [
+          IconButton(
+              tooltip: 'Send for review',
+              icon: _sending
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.cloud_upload_outlined),
+              onPressed: _sending ? null : _sendForReview),
           IconButton(
               tooltip: 'Copy all',
               icon: const Icon(Icons.copy),
@@ -76,6 +121,21 @@ class _LogScreenState extends State<LogScreen> {
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          ListenableBuilder(
+            listenable: _review,
+            builder: (context, _) => _review.pending == 0 && _review.sent == 0
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                    child: Text(
+                      _review.pending > 0
+                          ? '${_review.pending} log(s) waiting to be sent for review'
+                              '${_review.lastError == null ? '' : ': ${_review.lastError}'}'
+                          : 'All logs sent for review',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+          ),
           if (_path != null)
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
