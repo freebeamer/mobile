@@ -9,11 +9,13 @@ import '../../doip/payload_types.dart';
 import '../../hsfz/frame.dart';
 import 'doip_data_source.dart';
 import 'ecu_identity.dart';
+import 'enet_discovery.dart';
 import 'hsfz_data_source.dart';
 
-enum EnetProtocol { hsfz, doip }
+export 'enet_discovery.dart'
+    show EnetProtocol, EnetEndpoint, EnetAnnouncement, IEnetEndpointMemory;
 
-/// Settings for the fallback port scanner. Defaults mirror pkg/enet.
+/// Settings for the fallback search. Mirrors pkg/enet.Options.
 class EnetScanOptions {
   /// Ports tried, in order, after the requested one fails.
   final List<int> knownPorts;
@@ -27,6 +29,23 @@ class EnetScanOptions {
   final Duration sweepTimeout;
   final int sweepConcurrency;
   final Duration sweepDeadline;
+
+  /// UDP vehicle identification before the known ports.
+  final bool discover;
+  final bool discoverBroadcast;
+  final Duration discoverWait;
+  final int hsfzDiscoveryPort;
+  final int doipDiscoveryPort;
+
+  /// TCP ports dialled for a gateway found by discovery.
+  final int hsfzPort;
+  final int doipPort;
+
+  /// Before sweeping, check that the host answers at all (see
+  /// probeReachable) and stop with a clear error if it doesn't.
+  final bool checkReachable;
+  final List<int> reachabilityPorts;
+  final Duration reachabilityTimeout;
 
   /// Turns the whole fallback off: only the requested port is tried.
   final bool enabled;
@@ -42,6 +61,19 @@ class EnetScanOptions {
     this.sweepTimeout = const Duration(milliseconds: 400),
     this.sweepConcurrency = 64,
     this.sweepDeadline = const Duration(seconds: 90),
+    this.discover = true,
+    this.discoverBroadcast = true,
+    this.discoverWait = const Duration(milliseconds: 1500),
+    this.hsfzDiscoveryPort = hsfzControlPort,
+    this.doipDiscoveryPort = defaultTcpPort,
+    this.hsfzPort = hsfzDefaultTcpPort,
+    this.doipPort = defaultTcpPort,
+    this.checkReachable = true,
+    this.reachabilityPorts = const [
+      80, 443, 22, 23, 53, 8080, 35000, //
+      hsfzDefaultTcpPort, defaultTcpPort, hsfzControlPort
+    ],
+    this.reachabilityTimeout = const Duration(milliseconds: 1500),
     this.enabled = true,
   });
 }
@@ -49,16 +81,22 @@ class EnetScanOptions {
 /// Connects to a BMW ENET endpoint without the caller knowing the
 /// protocol or port. Mirrors pkg/enet.Connect.
 ///
-/// [connect] only records host and port. [activate] then tries the
-/// requested port (HSFZ first, or DoIP first on 13400); if no ECU
-/// answers it tries the other known ENET ports, then sweeps the host for
-/// open TCP ports and probes each. The first port where an ECU answers
-/// becomes the active link, and every later call goes to it.
+/// [connect] only records host and port. [activate] then tries, stopping
+/// at the first port where an ECU answers:
+///  1. the requested port (HSFZ first, or DoIP first on 13400);
+///  2. the endpoint that last worked for this adapter, if remembered;
+///  3. gateways that answer UDP vehicle identification (HSFZ/DoIP);
+///  4. the other known ENET ports;
+///  5. if no TCP dial so far reached the host, a quick reachability
+///     check: an unreachable host fails here instead of being swept;
+///  6. a sweep of the host for open TCP ports, probing each.
+/// The endpoint that answers is remembered for next time.
 class EnetDataSourceImpl implements IDoipDataSource {
   final IDoipDataSource _doip;
   final HsfzDataSourceImpl _hsfz;
   final IConnectionLog _log;
   final EcuIdentityStore? _identity;
+  final IEnetEndpointMemory? _memory;
   final EnetScanOptions scan;
 
   String? _host;
@@ -69,18 +107,24 @@ class EnetDataSourceImpl implements IDoipDataSource {
   /// What the last successful [activate] found.
   EnetProtocol? protocol;
   int? activePort;
+  String? activeHost;
   bool scanned = false;
+
+  /// UDP discovery replies from the last [activate] (empty if it didn't run).
+  List<EnetAnnouncement> discovered = const [];
 
   EnetDataSourceImpl({
     required IDoipDataSource doip,
     required HsfzDataSourceImpl hsfz,
     IConnectionLog log = const NoopConnectionLog(),
     EcuIdentityStore? identity,
+    IEnetEndpointMemory? memory,
     this.scan = const EnetScanOptions(),
   })  : _doip = doip,
         _hsfz = hsfz,
         _log = log,
-        _identity = identity;
+        _identity = identity,
+        _memory = memory;
 
   @override
   int? get targetAddress => _active?.targetAddress;
@@ -99,83 +143,150 @@ class EnetDataSourceImpl implements IDoipDataSource {
       {Duration timeout = const Duration(seconds: 2)}) async {
     final host = _host;
     if (host == null) throw DoipException('not connected; call connect first');
-    final failures = <String>[];
-    final identified = <String>[];
-    final tried = <int>{};
+    final search = _Search(host);
 
-    Future<int?> tryPort(int port) async {
-      tried.add(port);
-      final order = port == defaultTcpPort
-          ? [EnetProtocol.doip, EnetProtocol.hsfz]
-          : [EnetProtocol.hsfz, EnetProtocol.doip];
+    Future<int?> tryPort(String dialHost, int port,
+        {EnetProtocol? first}) async {
+      search.tried.add('$dialHost:$port');
+      final preferred = first ??
+          (port == defaultTcpPort ? EnetProtocol.doip : EnetProtocol.hsfz);
+      final order = [
+        preferred,
+        ...EnetProtocol.values.where((p) => p != preferred)
+      ];
       for (final p in order) {
         final source = p == EnetProtocol.hsfz ? _hsfz : _doip;
         try {
-          await source.connect(host, port, timeout: _dialTimeout);
+          await source.connect(dialHost, port, timeout: _dialTimeout);
+        } catch (e) {
+          // HSFZ and DoIP dial the same TCP port: if the dial itself
+          // failed, the other protocol can't do better.
+          await source.close();
+          if (e is SocketException && isConnectionRefused(e)) {
+            search.reachable = true;
+          }
+          _fail(search, dialHost, port, p, '$e', null);
+          break;
+        }
+        search.reachable = true;
+        try {
           final target = await source.activate(sourceAddress, activationType,
               timeout: timeout);
           _active = source;
           protocol = p;
           activePort = port;
+          activeHost = dialHost;
           _log.log('enet',
-              'connected: ${p.name} on port $port, target 0x${target.toRadixString(16)}');
+              'connected: ${p.name} on ${dialHost == host ? '' : '$dialHost:'}port $port, target 0x${target.toRadixString(16)}');
           _identity?.connected(p.name, port, target);
+          await _memory?.remember(host, EnetEndpoint(dialHost, port, p));
           await logEcuIdentity(source, _log, store: _identity);
           return target;
         } catch (e) {
           await source.close();
-          final message = e is HsfzException
-              ? e.message
-              : e is DoipException
-                  ? e.message
-                  : '$e';
-          _log.log('enet', 'port $port ${p.name}: $message');
-          failures.add('port $port ${p.name}: $message');
-          final spokeIt = (e is HsfzException && e.identified) ||
-              (e is DoipException &&
-                  e.message.startsWith('routing activation denied'));
-          if (spokeIt) {
-            identified.add('port $port speaks ${p.name} but: $message');
-          }
-          if (e is SocketException && _isRefused(e)) break; // nothing listening
+          _fail(search, dialHost, port, p, _message(e), e);
         }
       }
       return null;
     }
 
     scanned = false;
+    discovered = const [];
     _identity?.startConnecting(host, _port);
     try {
-      return await _search(host, tryPort, tried, identified, failures);
+      return await _search(host, search, tryPort);
     } catch (e) {
       _identity?.failed(e is DoipException ? e.message : '$e');
       rethrow;
     }
   }
 
-  Future<int> _search(String host, Future<int?> Function(int) tryPort,
-      Set<int> tried, List<String> identified, List<String> failures) async {
+  void _fail(_Search search, String dialHost, int port, EnetProtocol p,
+      String message, Object? error) {
+    final where = dialHost == search.host ? 'port $port' : '$dialHost:$port';
+    _log.log('enet', '$where ${p.name}: $message');
+    search.failures.add('$where ${p.name}: $message');
+    final spokeIt = (error is HsfzException && error.identified) ||
+        (error is DoipException &&
+            error.message.startsWith('routing activation denied'));
+    if (spokeIt) search.identified.add('$where speaks ${p.name} but: $message');
+  }
+
+  static String _message(Object e) => e is HsfzException
+      ? e.message
+      : e is DoipException
+          ? e.message
+          : '$e';
+
+  Future<int> _search(
+      String host,
+      _Search search,
+      Future<int?> Function(String, int, {EnetProtocol? first})
+          tryPort) async {
+    bool tried(String h, int port) => search.tried.contains('$h:$port');
+
     _log.log('enet', 'trying $host:$_port (auto-detect)');
-    final direct = await tryPort(_port);
+    final direct = await tryPort(host, _port);
     if (direct != null) return direct;
-    if (!scan.enabled) throw _notFound(host, identified, failures, null);
+    if (!scan.enabled) throw _notFound(search, null);
 
     scanned = true;
-    for (final port in scan.knownPorts) {
-      if (tried.contains(port)) continue;
-      _log.log('enet', 'fallback: trying known ENET port $port');
-      final target = await tryPort(port);
+
+    final remembered = await _memory?.recall(host);
+    if (remembered != null && !tried(remembered.host, remembered.port)) {
+      _log.log('enet', 'fallback: trying remembered endpoint $remembered');
+      final target = await tryPort(remembered.host, remembered.port,
+          first: remembered.protocol);
       if (target != null) return target;
+    }
+
+    if (scan.discover) {
+      _log.log('enet',
+          'fallback: UDP vehicle identification (HSFZ ${scan.hsfzDiscoveryPort}, DoIP ${scan.doipDiscoveryPort})');
+      discovered = await discoverEnet(host,
+          hsfzPort: scan.hsfzDiscoveryPort,
+          doipPort: scan.doipDiscoveryPort,
+          broadcast: scan.discoverBroadcast,
+          wait: scan.discoverWait,
+          log: _log);
+      _log.log('enet', 'discovery: ${discovered.length} reply(ies)');
+      for (final a in discovered) {
+        if (a.address == host) search.reachable = true;
+        final port =
+            a.protocol == EnetProtocol.hsfz ? scan.hsfzPort : scan.doipPort;
+        if (tried(a.address, port)) continue;
+        final target = await tryPort(a.address, port, first: a.protocol);
+        if (target != null) return target;
+      }
+    }
+
+    for (final port in scan.knownPorts) {
+      if (tried(host, port)) continue;
+      _log.log('enet', 'fallback: trying known ENET port $port');
+      final target = await tryPort(host, port);
+      if (target != null) return target;
+    }
+
+    if (scan.checkReachable && !search.reachable) {
+      final ports = scan.reachabilityPorts
+          .where((p) => !scan.skipPorts.contains(p))
+          .toList();
+      _log.log('enet', 'checking $host is reachable (ports $ports)');
+      if (!await probeReachable(host, ports,
+          timeout: scan.reachabilityTimeout)) {
+        throw await _unreachable(host);
+      }
+      _log.log('enet', '$host is reachable');
     }
 
     _log.log('enet', 'fallback: sweeping $host for open TCP ports');
-    final open = await _sweep(host, tried);
+    final open = await _sweep(host, search.tried);
     _log.log('enet', 'sweep found ${open.length} open port(s): $open');
     for (final port in open) {
-      final target = await tryPort(port);
+      final target = await tryPort(host, port);
       if (target != null) return target;
     }
-    throw _notFound(host, identified, failures, open);
+    throw _notFound(search, open);
   }
 
   @override
@@ -194,11 +305,12 @@ class EnetDataSourceImpl implements IDoipDataSource {
     _active = null;
     protocol = null;
     activePort = null;
+    activeHost = null;
   }
 
-  Future<List<int>> _sweep(String host, Set<int> tried) async {
+  Future<List<int>> _sweep(String host, Set<String> tried) async {
     final ports = (scan.sweepPorts ?? List<int>.generate(65535, (i) => i + 1))
-        .where((p) => !tried.contains(p) && !scan.skipPorts.contains(p))
+        .where((p) => !tried.contains('$host:$p') && !scan.skipPorts.contains(p))
         .toList();
     final open = <int>[];
     final deadline = DateTime.now().add(scan.sweepDeadline);
@@ -231,20 +343,44 @@ class EnetDataSourceImpl implements IDoipDataSource {
     return open;
   }
 
-  Exception _notFound(String host, List<String> identified,
-      List<String> failures, List<int>? open) {
+  Future<Exception> _unreachable(String host) async {
+    var addresses = '';
+    try {
+      final ips = (await NetworkInterface.list(
+              includeLoopback: false, type: InternetAddressType.IPv4))
+          .expand((i) => i.addresses.map((a) => '${i.name} ${a.address}'))
+          .toList();
+      addresses = ips.isEmpty ? ' (phone has no IPv4 address)' : ' (phone: ${ips.join(', ')})';
+    } catch (_) {}
+    return DoipException(
+        'adapter $host is not reachable: no TCP port answered or refused and '
+        'no UDP discovery reply — is the phone joined to the adapter Wi-Fi?'
+        '$addresses');
+  }
+
+  Exception _notFound(_Search search, List<int>? open) {
     final parts = [
-      'no HSFZ or DoIP diagnostic service found on $host',
-      ...identified,
-      if (failures.isNotEmpty) failures.first,
+      'no HSFZ or DoIP diagnostic service found on ${search.host}',
+      ...search.identified,
+      if (search.failures.isNotEmpty) search.failures.first,
       open == null
           ? 'fallback scan disabled'
           : 'sweep found open port(s) $open, none answered as HSFZ or DoIP',
     ];
     return DoipException(parts.join('; '));
   }
+}
 
-  static bool _isRefused(SocketException e) =>
-      const {111, 61, 10061}.contains(e.osError?.errorCode) ||
-      e.message.toLowerCase().contains('refused');
+/// Bookkeeping for one [EnetDataSourceImpl.activate] call.
+class _Search {
+  final String host;
+  final Set<String> tried = {};
+  final List<String> failures = [];
+  final List<String> identified = [];
+
+  /// Some TCP dial to [host] connected or was refused, or [host] answered
+  /// discovery: it is on the network, so a sweep can find something.
+  bool reachable = false;
+
+  _Search(this.host);
 }
