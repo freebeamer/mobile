@@ -5,6 +5,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:freebeamer_mobile/core/telemetry/telemetry_upload_service.dart';
 import 'package:freebeamer_mobile/core/telemetry/telemetry_upload_status.dart';
 import 'package:freebeamer_mobile/data/models/device_pairing.dart';
+import 'package:freebeamer_mobile/data/models/garage_account.dart';
+import 'package:freebeamer_mobile/data/models/telemetry_session.dart';
+import 'package:freebeamer_mobile/domain/repositories/garage_account_repository.dart';
 import 'package:freebeamer_mobile/data/models/mhd_field.dart';
 import 'package:freebeamer_mobile/data/models/mhd_value.dart';
 import 'package:freebeamer_mobile/data/models/telemetry_sample.dart';
@@ -119,6 +122,35 @@ class FakeTelemetryUploadService implements ITelemetryUploadService {
 
   @override
   TelemetryUploadStatus get status => const TelemetryUploadStatus();
+}
+
+/// Stands in for the signed-in technician's garage account.
+class FakeGarageAccount implements IGarageAccountRepository {
+  Object? startError;
+  final started = <LiveSessionStart>[];
+  final ended = <LiveSessionStart>[];
+
+  @override
+  Future<LiveSessionStart?> startLiveSession() async {
+    if (startError != null) throw startError!;
+    final s = LiveSessionStart(
+      vehicleId: 'v1',
+      sessionId: 'live-${started.length}',
+      telemetrySession: TelemetrySession(
+          id: '0123456789abcdef0123456789abcde${started.length}',
+          vehicle: const VehicleClaim(label: 'BMW 535i')),
+      warnings: const ['no stock iteration yet'],
+    );
+    started.add(s);
+    return s;
+  }
+
+  @override
+  Future<void> endLiveSession(LiveSessionStart session) async =>
+      ended.add(session);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 void main() {
@@ -245,5 +277,59 @@ void main() {
     expect(vehicle.connections, 1);
     expect(uploadService.startCalled, isTrue);
     expect(cubit.currentSessionToken, isNull);
+  });
+
+  group('with a selected vehicle', () {
+    Future<(ConnectionCubit, FakeTelemetryUploadService)> run(
+        FakeGarageAccount garage) async {
+      final vehicle = FakeVehicle();
+      final uploadService = FakeTelemetryUploadService();
+      final cubit = ConnectionCubit(
+          connectToVehicle: ConnectToVehicle(vehicle),
+          disconnectFromVehicle: DisconnectFromVehicle(vehicle),
+          readLiveSample: ReadLiveSample(vehicle),
+          telemetryUploadService: uploadService,
+          negotiateTelemetry: NegotiateTelemetry(FakeTelemetryRepository(2)),
+          authenticateDevice:
+              AuthenticateDevice(FakeDeviceAuthRemoteDataSource()),
+          buildTelemetryConfig: fakeBuildTelemetryConfig,
+          garageAccount: garage);
+      uploadService.stopCallback = cubit.stop;
+      addTearDown(cubit.close);
+      await cubit.start(
+          pairing: testPairing,
+          address: 'mock',
+          port: 13400,
+          deviceId: 'android',
+          sampleInterval: Duration.zero);
+      return (cubit, uploadService);
+    }
+
+    test('streams with the session the vehicles service issued, then ends it',
+        () async {
+      final garage = FakeGarageAccount();
+      final (cubit, upload) = await run(garage);
+      expect(garage.started, hasLength(1));
+      final issued = garage.started.single.telemetrySession;
+      expect(upload.samples.map((s) => s.session), [issued, issued]);
+      expect(upload.samples.map((s) => s.sequence), [0, 1]);
+      await Future<void>.delayed(Duration.zero);
+      expect(garage.ended, garage.started);
+      expect(cubit.state.vehicleRecording, VehicleRecording.recording);
+      expect(cubit.state.vehicleWarnings, ['no stock iteration yet']);
+    });
+
+    test('streams anyway with a random session when it cannot start one',
+        () async {
+      final garage = FakeGarageAccount()
+        ..startError = const GarageAccountException('could not start');
+      final (cubit, upload) = await run(garage);
+      expect(upload.samples, hasLength(2));
+      expect(upload.samples.first.session, isNotNull);
+      expect(upload.samples.first.session!.vehicle, isNull);
+      expect(garage.ended, isEmpty);
+      expect(cubit.state.vehicleRecording, VehicleRecording.failed);
+      expect(cubit.state.vehicleWarnings, ['could not start']);
+    });
   });
 }

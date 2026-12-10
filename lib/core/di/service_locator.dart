@@ -33,6 +33,10 @@ import '../../presentation/cubits/connection_cubit.dart';
 import '../../presentation/cubits/tuners_cubit.dart';
 import '../ecu/ecu_identity_store.dart';
 import '../../data/datasources/log_review_remote_data_source.dart';
+import '../../data/datasources/garage_account_remote_data_source.dart';
+import '../../data/repositories/garage_account_repository_impl.dart';
+import '../../domain/repositories/garage_account_repository.dart';
+import '../../presentation/cubits/garage_account_cubit.dart';
 import '../logging/connection_log.dart';
 import '../logging/log_review_service.dart';
 import '../telemetry/telemetry_upload_service.dart';
@@ -89,6 +93,12 @@ void setupServiceLocator() {
   // time. Talks to the remote/local data sources directly (not through
   // ITelemetryRepository, whose send/flushBuffer stay as unused-but-tested
   // low-level primitives — see that class's doc comment).
+  sl.registerLazySingleton<IGarageAccountRemoteDataSource>(
+      () => GarageAccountRemoteDataSourceImpl());
+  sl.registerLazySingleton<IGarageAccountRepository>(
+      () => GarageAccountRepositoryImpl(sl(), sl()));
+  sl.registerFactory(() => GarageAccountCubit(sl()));
+
   sl.registerLazySingleton<ITelemetryUploadService>(
       () => TelemetryUploadServiceImpl(sl(), sl()));
 
@@ -123,6 +133,7 @@ void setupServiceLocator() {
       negotiateTelemetry: sl(),
       authenticateDevice: sl(),
       log: sl(),
+      garageAccount: sl(),
     ),
   );
   sl.registerFactory(
