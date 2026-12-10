@@ -11,6 +11,19 @@ Flutter companion for read-only acquisition, local buffering, QR/deep-link devic
 
 See [mobile setup and implementation notes](docs/mobile-development.md), including iOS platform generation. The Android platform folder is committed.
 
+## Garage sign-in
+
+Tap **Sign in to your garage** on the home screen, enter the garage
+server's address with your username and password, then pick the vehicle on
+the bench. The app reads the server's `/.well-known/freebeamer` to find its
+services. The session token (never the password) is kept in secure storage.
+
+While a vehicle is selected, each streaming session starts a live session at
+the vehicles service and streams with the telemetry session it issues, so the
+garage keeps every reading with that vehicle and technician. The session is
+ended when streaming stops. If it can't be started (offline, or the role lacks
+`live.record`), streaming carries on unrecorded and the status screen says so.
+
 ## Development
 
 ```sh

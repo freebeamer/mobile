@@ -8,7 +8,9 @@ import '../../core/telemetry/telemetry_upload_service.dart';
 import '../../data/models/device_pairing.dart';
 import '../../data/models/telemetry_config.dart';
 import '../../data/models/telemetry_sample.dart';
+import '../../data/models/garage_account.dart';
 import '../../data/models/telemetry_session.dart';
+import '../../domain/repositories/garage_account_repository.dart';
 import '../../domain/usecases/authenticate_device.dart';
 import '../../domain/usecases/negotiate_telemetry.dart';
 import '../../domain/usecases/connect_to_vehicle.dart';
@@ -48,6 +50,7 @@ class ConnectionCubit extends Cubit<VehicleConnectionState> {
       required String sessionToken}) _buildTelemetryConfig;
   final IConnectionLog _log;
   final LogReviewService? _logReview;
+  final IGarageAccountRepository? _garageAccount;
   bool _running = false;
 
   bool _stopRequested = false;
@@ -77,7 +80,9 @@ class ConnectionCubit extends Cubit<VehicleConnectionState> {
         buildTelemetryConfig,
     IConnectionLog log = const NoopConnectionLog(),
     LogReviewService? logReview,
+    IGarageAccountRepository? garageAccount,
   })  : _log = log,
+        _garageAccount = garageAccount,
         _logReview = logReview,
         _connectToVehicle = connectToVehicle,
         _disconnectFromVehicle = disconnectFromVehicle,
@@ -110,7 +115,9 @@ class ConnectionCubit extends Cubit<VehicleConnectionState> {
     emit(state.copyWith(
         status: ConnectionStatus.connecting,
         clearConnectionError: true,
-        clearRecordingError: true));
+        clearRecordingError: true,
+        clearVehicleRecording: true));
+    LiveSessionStart? liveSession;
 
     try {
       // A relay/auth failure here is not fatal: the vehicle connection
@@ -143,8 +150,32 @@ class ConnectionCubit extends Cubit<VehicleConnectionState> {
         // Unknown/offline: retain v2 identity locally. Delivery checks again.
       }
       if (_stopRequested || isClosed) return;
-      final session =
-          version == telemetryVersion ? TelemetrySession.create() : null;
+      TelemetrySession? session;
+      if (version == telemetryVersion) {
+        // With a signed-in technician and a selected vehicle, the
+        // vehicles service issues the session, so every reading is kept
+        // with that vehicle. Otherwise (or offline) a random one.
+        try {
+          liveSession = await _garageAccount
+              ?.startLiveSession()
+              .timeout(const Duration(seconds: 8));
+          if (liveSession != null) {
+            _log.log('vehicle',
+                'live session ${liveSession.sessionId} started; readings are recorded to the vehicle');
+            emit(state.copyWith(
+                vehicleRecording: VehicleRecording.recording,
+                vehicleWarnings: liveSession.warnings));
+          }
+        } catch (e) {
+          _log.log('vehicle',
+              'could not start a live session (readings are not recorded to the vehicle): $e');
+          emit(state.copyWith(
+              vehicleRecording: VehicleRecording.failed,
+              vehicleWarnings: [e.toString()]));
+        }
+        session = liveSession?.telemetrySession ?? TelemetrySession.create();
+      }
+      if (_stopRequested || isClosed) return;
       var sequence = 0;
       _log.log('session', 'connecting to adapter…');
       final target = await _connectToVehicle(
@@ -187,6 +218,12 @@ class ConnectionCubit extends Cubit<VehicleConnectionState> {
             status: ConnectionStatus.error, connectionError: e.toString()));
       }
     } finally {
+      final ended = liveSession;
+      if (ended != null) {
+        unawaited(_garageAccount!.endLiveSession(ended).catchError((Object e) {
+          _log.log('vehicle', 'could not end live session ${ended.sessionId}: $e');
+        }));
+      }
       try {
         await _telemetryUploadService.stop();
       } finally {

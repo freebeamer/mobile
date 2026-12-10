@@ -5,6 +5,10 @@ import '../../data/models/mhd_value.dart';
 
 enum ConnectionStatus { idle, connecting, streaming, stopped, error }
 
+/// Whether this session's readings are being recorded against a
+/// registered vehicle (see IGarageAccountRepository).
+enum VehicleRecording { none, recording, failed }
+
 class VehicleConnectionState extends Equatable {
   final ConnectionStatus status;
   final List<MhdValue> values;
@@ -29,6 +33,10 @@ class VehicleConnectionState extends Equatable {
   final double acquisitionRateHz;
   final double catchupProgress;
   final bool catchupInProgress;
+  final VehicleRecording vehicleRecording;
+
+  /// Warnings from starting the live session, or why it couldn't start.
+  final List<String> vehicleWarnings;
 
   const VehicleConnectionState({
     this.status = ConnectionStatus.idle,
@@ -44,6 +52,8 @@ class VehicleConnectionState extends Equatable {
     this.acquisitionRateHz = 0,
     this.catchupProgress = 0,
     this.catchupInProgress = false,
+    this.vehicleRecording = VehicleRecording.none,
+    this.vehicleWarnings = const [],
   });
 
   VehicleConnectionState copyWith({
@@ -62,6 +72,9 @@ class VehicleConnectionState extends Equatable {
     double? acquisitionRateHz,
     double? catchupProgress,
     bool? catchupInProgress,
+    VehicleRecording? vehicleRecording,
+    List<String>? vehicleWarnings,
+    bool clearVehicleRecording = false,
   }) {
     return VehicleConnectionState(
       status: status ?? this.status,
@@ -77,6 +90,12 @@ class VehicleConnectionState extends Equatable {
       acquisitionRateHz: acquisitionRateHz ?? this.acquisitionRateHz,
       catchupProgress: catchupProgress ?? this.catchupProgress,
       catchupInProgress: catchupInProgress ?? this.catchupInProgress,
+      vehicleRecording: clearVehicleRecording
+          ? VehicleRecording.none
+          : (vehicleRecording ?? this.vehicleRecording),
+      vehicleWarnings: clearVehicleRecording
+          ? const []
+          : (vehicleWarnings ?? this.vehicleWarnings),
     );
   }
 
@@ -114,5 +133,7 @@ class VehicleConnectionState extends Equatable {
         acquisitionRateHz,
         catchupProgress,
         catchupInProgress,
+        vehicleRecording,
+        vehicleWarnings,
       ];
 }

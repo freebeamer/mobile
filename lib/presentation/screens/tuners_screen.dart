@@ -5,8 +5,10 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import '../../core/di/service_locator.dart';
 import '../../data/models/device_pairing.dart';
 import '../../hsfz/frame.dart';
+import '../cubits/garage_account_cubit.dart';
 import '../cubits/tuners_cubit.dart';
 import '../cubits/tuners_state.dart';
+import 'garage_screen.dart';
 import 'log_screen.dart';
 import 'status_screen.dart';
 
@@ -24,6 +26,7 @@ class TunersScreen extends StatefulWidget {
 
 class _TunersScreenState extends State<TunersScreen> {
   late final TunersCubit _cubit;
+  late final GarageAccountCubit _garage;
   final _hostController = TextEditingController(text: '192.168.4.1');
   final _portController = TextEditingController(text: '$hsfzDefaultTcpPort');
   final _linkController = TextEditingController();
@@ -32,11 +35,20 @@ class _TunersScreenState extends State<TunersScreen> {
   void initState() {
     super.initState();
     _cubit = sl<TunersCubit>()..load();
+    _garage = sl<GarageAccountCubit>()..load();
+  }
+
+  void _openGarage() {
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => BlocProvider.value(
+          value: _garage, child: const GarageScreen()),
+    ));
   }
 
   @override
   void dispose() {
     _cubit.close();
+    _garage.close();
     _hostController.dispose();
     _portController.dispose();
     _linkController.dispose();
@@ -116,6 +128,31 @@ class _TunersScreenState extends State<TunersScreen> {
               padding: const EdgeInsets.all(16),
               child: ListView(
                 children: [
+                  BlocBuilder<GarageAccountCubit, GarageAccountState>(
+                    bloc: _garage,
+                    builder: (context, garage) {
+                      final account = garage.account;
+                      final vehicle = account?.vehicle;
+                      return Card(
+                        child: ListTile(
+                          leading: const Icon(Icons.garage_outlined),
+                          title: Text(account == null
+                              ? 'Sign in to your garage'
+                              : vehicle == null
+                                  ? '${account.username} · no vehicle selected'
+                                  : 'Recording to ${vehicle.label}'),
+                          subtitle: Text(account == null
+                              ? 'Record live sessions against a vehicle'
+                              : account.garageName.isNotEmpty
+                                  ? account.garageName
+                                  : account.server),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: _openGarage,
+                        ),
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 12),
                   TextField(
                     controller: _hostController,
                     decoration: const InputDecoration(labelText: 'Adapter IP'),

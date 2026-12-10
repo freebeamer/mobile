@@ -116,6 +116,7 @@ class _StatusScreenState extends State<StatusScreen> with WidgetsBindingObserver
                   _StatusBanner(state: state),
                   const SizedBox(height: 4),
                   _TelemetryStatusLine(state: state),
+                  _VehicleRecordingLine(state: state),
                   const SizedBox(height: 16),
                   Expanded(
                     child: ListView(
@@ -187,5 +188,25 @@ class _TelemetryStatusLine extends StatelessWidget {
       if (state.recordingError != null) 'error: ${state.recordingError}',
     ];
     return Text(parts.join(' · '), style: Theme.of(context).textTheme.bodySmall);
+  }
+}
+
+/// Whether the readings are being kept with a registered vehicle.
+class _VehicleRecordingLine extends StatelessWidget {
+  final VehicleConnectionState state;
+  const _VehicleRecordingLine({required this.state});
+
+  @override
+  Widget build(BuildContext context) {
+    final style = Theme.of(context).textTheme.bodySmall;
+    return switch (state.vehicleRecording) {
+      VehicleRecording.none => const SizedBox.shrink(),
+      VehicleRecording.recording => Text(
+          ['Recording to the vehicle', ...state.vehicleWarnings].join(' · '),
+          style: style),
+      VehicleRecording.failed => Text(
+          'Not recording to the vehicle: ${state.vehicleWarnings.join('; ')}',
+          style: style?.copyWith(color: Theme.of(context).colorScheme.error)),
+    };
   }
 }
